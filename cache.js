@@ -1,126 +1,128 @@
-class LRUCache {
-  constructor(capacity = 100) {
-    this.capacity = capacity;
-    this.map = new Map(); // Preserves insertion order in JS: oldest first, newest last
-    this.hits = 0;
-    this.misses = 0;
-    this.evictions = 0;
-  }
-
-  get(key) {
-    if (!this.map.has(key)) {
-      this.misses += 1;
-      return null;
-    }
-    const val = this.map.get(key);
-    // Refresh recency by re-inserting at the end
-    this.map.delete(key);
-    this.map.set(key, val);
-    this.hits += 1;
-    return val;
-  }
-
-  set(key, value) {
-    if (this.map.has(key)) {
-      this.map.delete(key);
-    } else if (this.map.size >= this.capacity) {
-      const oldestKey = this.map.keys().next().value;
-      this.map.delete(oldestKey);
-      this.evictions += 1;
-    }
-    this.map.set(key, value);
-  }
-
-  stats() {
-    const total = this.hits + this.misses;
-    const hitRate = total > 0 ? ((this.hits / total) * 100).toFixed(1) + '%' : '0.0%';
-    return { size: this.map.size, capacity: this.capacity, hits: this.hits, misses: this.misses, evictions: this.evictions, hitRate };
+class DLLNode {
+  constructor(key, value, expiresAt = Infinity) {
+    this.key = key;
+    this.value = value;
+    this.expiresAt = expiresAt;
+    this.prev = null;
+    this.next = null;
   }
 }
 
-class ConsistentHashCluster {
-  constructor(virtualNodes = 64, perNodeCapacity = 250) {
-    this.virtualNodes = virtualNodes;
-    this.perNodeCapacity = perNodeCapacity;
-    this.shards = new Map(); // nodeId -> LRUCache
-    this.ring = []; // [{ hash, nodeId }] sorted by hash
-  }
-
-  _hash(str) {
-    let h = 0x811c9dc5;
-    for (let i = 0; i < str.length; i++) {
-      h ^= str.charCodeAt(i);
-      h = Math.imul(h, 0x01000193);
+class NanoLRUCache {
+  constructor({ capacity = 128, defaultTtlMs = null, now = () => Date.now(), onEvict = null } = {}) {
+    if (!Number.isInteger(capacity) || capacity <= 0) {
+      throw new Error("Capacity must be a positive integer");
     }
-    return h >>> 0;
+    this.capacity = capacity;
+    this.defaultTtlMs = defaultTtlMs;
+    this.now = now;
+    this.onEvict = onEvict;
+
+    this.map = new Map();
+    this.head = new DLLNode("__HEAD__", null);
+    this.tail = new DLLNode("__TAIL__", null);
+    this.head.next = this.tail;
+    this.tail.prev = this.head;
+
+    this.stats = { hits: 0, misses: 0, evictions: 0, expirations: 0 };
   }
 
-  addNode(nodeId) {
-    if (this.shards.has(nodeId)) return;
-    this.shards.set(nodeId, new LRUCache(this.perNodeCapacity));
-    for (let v = 0; v < this.virtualNodes; v++) {
-      this.ring.push({ hash: this._hash(`${nodeId}#vnode-${v}`), nodeId });
-    }
-    this.ring.sort((a, b) => a.hash - b.hash);
+  _removeNode(node) {
+    node.prev.next = node.next;
+    node.next.prev = node.prev;
+    node.prev = null;
+    node.next = null;
   }
 
-  removeNode(nodeId) {
-    this.shards.delete(nodeId);
-    this.ring = this.ring.filter((entry) => entry.nodeId !== nodeId);
+  _insertFront(node) {
+    node.next = this.head.next;
+    node.prev = this.head;
+    this.head.next.prev = node;
+    this.head.next = node;
   }
 
-  getNodeForKey(key) {
-    if (this.ring.length === 0) return null;
-    const h = this._hash(String(key));
-    // Binary search for first vnode with hash >= h
-    let lo = 0;
-    let hi = this.ring.length - 1;
-    let idx = 0;
-    while (lo <= hi) {
-      const mid = (lo + hi) >>> 1;
-      if (this.ring[mid].hash >= h) {
-        idx = mid;
-        hi = mid - 1;
-      } else {
-        lo = mid + 1;
-      }
-    }
-    return this.ring[idx].nodeId;
-  }
-
-  set(key, value) {
-    const nodeId = this.getNodeForKey(key);
-    if (!nodeId) throw new Error('No cache nodes in ring');
-    this.shards.get(nodeId).set(key, value);
-    return nodeId;
+  _moveToFront(node) {
+    this._removeNode(node);
+    this._insertFront(node);
   }
 
   get(key) {
-    const nodeId = this.getNodeForKey(key);
-    if (!nodeId) return null;
-    return this.shards.get(nodeId).get(key);
+    const node = this.map.get(key);
+    if (!node) {
+      this.stats.misses += 1;
+      return undefined;
+    }
+
+    if (node.expiresAt <= this.now()) {
+      this._removeNode(node);
+      this.map.delete(key);
+      this.stats.misses += 1;
+      this.stats.expirations += 1;
+      if (this.onEvict) this.onEvict(node.key, node.value, "EXPIRED");
+      return undefined;
+    }
+
+    this._moveToFront(node);
+    this.stats.hits += 1;
+    return node.value;
   }
 
-  clusterStats() {
-    return Array.from(this.shards.entries()).map(([nodeId, lru]) => ({ nodeId, ...lru.stats() }));
+  set(key, value, ttlMs = this.defaultTtlMs) {
+    const expiresAt = ttlMs !== null && ttlMs !== undefined ? this.now() + ttlMs : Infinity;
+    const existing = this.map.get(key);
+
+    if (existing) {
+      existing.value = value;
+      existing.expiresAt = expiresAt;
+      this._moveToFront(existing);
+      return this;
+    }
+
+    if (this.map.size >= this.capacity) {
+      const lru = this.tail.prev;
+      this._removeNode(lru);
+      this.map.delete(lru.key);
+      this.stats.evictions += 1;
+      if (this.onEvict) this.onEvict(lru.key, lru.value, "CAPACITY");
+    }
+
+    const node = new DLLNode(key, value, expiresAt);
+    this._insertFront(node);
+    this.map.set(key, node);
+    return this;
+  }
+
+  delete(key) {
+    const node = this.map.get(key);
+    if (!node) return false;
+    this._removeNode(node);
+    this.map.delete(key);
+    return true;
+  }
+
+  size() {
+    return this.map.size;
   }
 }
 
 if (require.main === module) {
-  const cluster = new ConsistentHashCluster(64, 50);
-  cluster.addNode('redis-shard-1');
-  cluster.addNode('redis-shard-2');
-  cluster.addNode('redis-shard-3');
+  let clock = 1000;
+  const evicted = [];
+  const cache = new NanoLRUCache({
+    capacity: 3,
+    defaultTtlMs: 5000,
+    now: () => clock,
+    onEvict: (k, v, reason) => evicted.push({ k, v, reason }),
+  });
 
-  for (let i = 1; i <= 120; i++) {
-    cluster.set(`session:${i}`, { userId: i });
-  }
-  for (let i = 1; i <= 60; i++) {
-    cluster.get(`session:${i}`);
-  }
+  cache.set("session:1", "alice").set("session:2", "bob").set("session:3", "charlie");
+  cache.get("session:1"); // Promotes session:1 to MRU; session:2 becomes LRU
+  cache.set("session:4", "diana"); // Evicts session:2
 
-  console.log('Consistent Hash Ring Distribution & LRU Eviction Telemetry:\n');
-  console.table(cluster.clusterStats());
+  clock += 6000; // Expire remaining entries
+  console.log("Lookup expired session:1:", cache.get("session:1"));
+  console.log("Eviction Log:", evicted);
+  console.log("Cache Telemetry:", cache.stats);
 }
 
-module.exports = { LRUCache, ConsistentHashCluster };
+module.exports = { NanoLRUCache };

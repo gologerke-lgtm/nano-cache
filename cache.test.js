@@ -1,36 +1,33 @@
-const test = require('node:test');
-const assert = require('node:assert/strict');
-const { LRUCache, ConsistentHashCluster } = require('./cache');
+const test = require("node:test");
+const assert = require("node:assert/strict");
+const { NanoLRUCache } = require("./cache");
 
-test('LRUCache evicts the least recently accessed key when capacity is reached', () => {
-  const lru = new LRUCache(2);
-  lru.set('a', 1);
-  lru.set('b', 2);
-  // Access 'a' so 'b' becomes least recently used
-  assert.equal(lru.get('a'), 1);
-  lru.set('c', 3);
+test("NanoLRUCache evicts least-recently-used entries in O(1) and promotes on access", () => {
+  const evictions = [];
+  const cache = new NanoLRUCache({
+    capacity: 2,
+    onEvict: (k, v, reason) => evictions.push({ k, v, reason }),
+  });
 
-  assert.equal(lru.get('b'), null);
-  assert.equal(lru.get('a'), 1);
-  assert.equal(lru.get('c'), 3);
-  assert.equal(lru.evictions, 1);
+  cache.set("a", 1).set("b", 2);
+  assert.equal(cache.get("a"), 1); // 'b' is now LRU
+  cache.set("c", 3); // Evicts 'b'
+
+  assert.equal(cache.get("b"), undefined);
+  assert.equal(cache.get("a"), 1);
+  assert.equal(cache.get("c"), 3);
+  assert.deepEqual(evictions, [{ k: "b", v: 2, reason: "CAPACITY" }]);
 });
 
-test('ConsistentHashCluster preserves existing key mappings when scaling up', () => {
-  const ring = new ConsistentHashCluster(64, 100);
-  ring.addNode('shard-1');
-  ring.addNode('shard-2');
+test("NanoLRUCache expires entries deterministically past TTL", () => {
+  let t = 100;
+  const cache = new NanoLRUCache({ capacity: 5, defaultTtlMs: 500, now: () => t });
 
-  const before = new Map();
-  for (let i = 0; i < 100; i++) {
-    before.set(`k:${i}`, ring.getNodeForKey(`k:${i}`));
-  }
+  cache.set("token", "xyz");
+  t += 499;
+  assert.equal(cache.get("token"), "xyz");
 
-  // Add 3rd shard -> majority of existing keys should stay on their original shard
-  ring.addNode('shard-3');
-  let unchanged = 0;
-  for (let i = 0; i < 100; i++) {
-    if (ring.getNodeForKey(`k:${i}`) === before.get(`k:${i}`)) unchanged++;
-  }
-  assert.ok(unchanged >= 50, `Expected >=50% key stability, got ${unchanged}%`);
+  t += 1;
+  assert.equal(cache.get("token"), undefined);
+  assert.equal(cache.stats.expirations, 1);
 });

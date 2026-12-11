@@ -1,8 +1,7 @@
-# NanoCache — Zero-Dependency Node.js LRU Cache & Consistent Hashing Ring
+# NanoCache — Zero-Dependency Node.js O(1) Doubly-Linked-List LRU & TTL Cache
 
-A lightweight distributed in-memory cache engine implementing O(1) Least Recently Used (LRU) eviction and a binary-searched Consistent Hash Ring with virtual nodes in pure Node.js.
+A constant-time $O(1)$ Least-Recently-Used (LRU) and Time-To-Live (TTL) in-memory cache engine in pure Node.js backed by a hash map and sentinel doubly-linked list with eviction hooks and hit/miss telemetry.
 
 ## Architecture & Modules
-- **LRU & Consistent Hash Ring (`cache.js`)**: O(1) `Map`-ordered LRU eviction, FNV-1a ring hashing with 64 virtual nodes per shard, and dynamic node scaling.
-- **Cluster HTTP API (`server.js`)**: Zero-dependency REST endpoints (`/cache/:key`, `/nodes/add`, `/nodes/remove`, `/stats`) on `127.0.0.1:6379`.
-- **Automated Regression Suite (`cache.test.js`)**: `node:test` verification covering LRU recency promotion, eviction, and consistent hash key stability.
+- **Doubly-Linked-List LRU Engine (`cache.js`)**: `NanoLRUCache` with $O(1)$ promotion/eviction, per-key TTL overrides, injectable monotonic clock, and `onEvict(key, value, reason)` callbacks.
+- **Automated Regression Suite (`cache.test.js`)**: `node:test` verification asserting MRU promotion order, capacity eviction callbacks, and deterministic TTL expiration.
